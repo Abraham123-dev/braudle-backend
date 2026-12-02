@@ -55,8 +55,9 @@ function isTransientError(error) {
   ) {
     return true;
   }
-
-  return false;
+  else {
+     return false;
+  }
 }
 
 let tokenizer = null;

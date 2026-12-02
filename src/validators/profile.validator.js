@@ -1,9 +1,5 @@
 import { z } from 'zod';
 
-// studyLevel, learningStyle, and goal accept preset values OR any custom string
-// (student can type 'other: preparing for WAEC science olympiad' etc.)
-// level stays as a strict enum — the AI uses it to decide explanation depth.
-
 export const onboardingSchema = z
   .object({
     studyLevel: z.string().trim().max(200).optional(),
