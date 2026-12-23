@@ -26,19 +26,33 @@ if (process.env.START_WORKER_IN_WEB === 'true') {
 // documents are left alone here because they may be waiting in BullMQ while the
 // worker is scaling or restarting.
 //
-// NO fileHash — these are pre-presigned or multipart-initiated documents where
-//    the user never completed the upload (closed the browser, network error, etc.).
+// NO fileHash — these are pre-presigned documents where the user never
+//    completed the upload (closed the browser, network error, etc.).
 //    They have no file in R2, no content, and no processing job queued.
 //    Action: DELETE them outright so they never show in the user's library.
+//    (Multipart-initiated documents are NOT in this category while their
+//    session is live — see the $nor clause below.)
 try {
   const { default: Document } = await import('./src/models/Document.model.js');
   const fifteenMinutesAgo = new Date(Date.now() - 15 * 60 * 1000);
 
-  // Category 1: ghost pre-presigned docs — delete them
+  // Category 1: ghost pre-presigned docs — delete them.
+  // NARROWED (resumable uploads): the old filter deleted ANY pending doc
+  // with no fileHash older than 15 minutes — including a document with a
+  // LIVE multipart session whose parts were already in R2 (a slow/paused
+  // upload + a server restart would have wiped the resumable record), and
+  // including confirmed documents whose client never sent a fileHash
+  // (confirmUpload only stores fileHash when the client supplies it).
+  // A doc is now deleted only when it is ALL of: pending, no fileHash,
+  // never confirmed, older than 15 minutes, AND has no active multipart
+  // session. An aborted session (uploadState 'aborted') IS deletable —
+  // abort already deleted its R2 parts, so there is nothing to resume.
   const ghostResult = await Document.deleteMany({
     processingStatus: 'pending',
     fileHash: { $exists: false },
+    uploadConfirmedAt: { $exists: false },
     createdAt: { $lt: fifteenMinutesAgo },
+    $nor: [{ multipartUploadId: { $exists: true }, uploadState: 'presigned' }],
   });
   if (ghostResult.deletedCount > 0) {
     logger.warn(

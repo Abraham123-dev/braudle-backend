@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { canConfirmUpload, isOwnedUploadSession } from '../src/utils/uploadSession.js';
+import { canConfirmUpload, isActiveMultipartSession, isOwnedUploadSession } from '../src/utils/uploadSession.js';
 
 test('multipart session is owned only when user, key, and upload ID all match', () => {
   const document = {
@@ -60,4 +60,30 @@ test('legacy documents without uploadState remain confirmable once', () => {
   assert.equal(canConfirmUpload({
     processingStatus: 'pending',
   }), true);
+});
+
+test('a multipart session is active only while presigned with an upload ID', () => {
+  // Live session: resumable via GET /:id/upload-status.
+  assert.equal(isActiveMultipartSession({
+    uploadState: 'presigned',
+    multipartUploadId: 'upload-a',
+  }), true);
+
+  // Completed / aborted / never-initiated sessions are not active.
+  assert.equal(isActiveMultipartSession({
+    uploadState: 'completed',
+    multipartUploadId: 'upload-a',
+  }), false);
+  assert.equal(isActiveMultipartSession({
+    uploadState: 'aborted',
+    multipartUploadId: 'upload-a',
+  }), false);
+  assert.equal(isActiveMultipartSession({
+    uploadState: 'presigned',
+  }), false);
+  assert.equal(isActiveMultipartSession({
+    uploadState: 'presigned',
+    multipartUploadId: '',
+  }), false);
+  assert.equal(isActiveMultipartSession(null), false);
 });

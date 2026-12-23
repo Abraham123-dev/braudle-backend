@@ -45,6 +45,13 @@ const documentSchema = new mongoose.Schema(
       type: String,
       index: true,
     },
+    // Total parts the frontend expects to upload (sent at initiate time).
+    // Lets GET /:id/upload-status report which part numbers are missing.
+    // Null when the client did not supply it (older clients).
+    totalParts: {
+      type: Number,
+      min: 1,
+    },
     uploadConfirmedAt: {
       type: Date,
     },
@@ -188,5 +195,7 @@ const documentSchema = new mongoose.Schema(
 documentSchema.index({ processingStatus: 1 });
 // Compound index for fetching a user's documents by status
 documentSchema.index({ userId: 1, processingStatus: 1 });
+// Supports the library list filter (unconfirmed uploads are hidden).
+documentSchema.index({ userId: 1, uploadState: 1, processingStatus: 1 });
 
 export default mongoose.model('Document', documentSchema);

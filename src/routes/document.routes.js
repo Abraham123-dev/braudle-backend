@@ -14,6 +14,7 @@ import {
   getDocuments,
   getDocument,
   getDocumentStatus,
+  getUploadStatus,
   deleteDocument,
   getPresignedUrl,
   confirmUpload,
@@ -56,6 +57,7 @@ router.post('/multipart/abort', verifyJWT, validate(abortMultipartSchema), abort
 router.get('/', verifyJWT, getDocuments);
 router.get('/:id', verifyJWT, getDocument);
 router.get('/:id/status', verifyJWT, getDocumentStatus);
+router.get('/:id/upload-status', verifyJWT, getUploadStatus);
 router.get('/:id/progress', verifyJWT, getDocumentProgressStream);
 router.get('/:id/concept-map', verifyJWT, getDocumentConceptMap);
 router.get('/:id/view', verifyJWT, getDocumentViewUrl);
