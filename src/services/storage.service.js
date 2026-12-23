@@ -2,6 +2,7 @@ import {
   S3Client,
   PutObjectCommand,
   GetObjectCommand,
+  HeadObjectCommand,
   DeleteObjectCommand,
   CreateMultipartUploadCommand,
   UploadPartCommand,
@@ -78,6 +79,40 @@ export const deleteFromR2 = async (key) => {
 };
 
 /**
+ * Phase 0: fetch an object's metadata without downloading it.
+ * Used by the file-validation gate to prove an upload exists, how big
+ * it is, and what Content-Type R2 stored for it — before the worker
+ * is ever queued. Throws (NoSuchKey / 404) when the object is absent.
+ */
+export const headObject = async (key) => {
+  const command = new HeadObjectCommand({
+    Bucket: env.cfR2.bucket,
+    Key: key,
+  });
+  return s3Client.send(command);
+};
+
+/**
+ * Phase 0: download only a byte range of an object (used to sniff the
+ * first bytes / magic bytes of an upload). `end` is inclusive, as in
+ * the HTTP Range header. The returned Buffer is at most end - start + 1
+ * bytes; callers must not request a large range here.
+ */
+export const getObjectRange = async (key, start, end) => {
+  const command = new GetObjectCommand({
+    Bucket: env.cfR2.bucket,
+    Key: key,
+    Range: `bytes=${start}-${end}`,
+  });
+  const response = await s3Client.send(command);
+  const chunks = [];
+  for await (const chunk of response.Body) {
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks);
+};
+
+/**
  * Generates a presigned URL for uploading a single file directly to R2
  */
 export const getPresignedPutUrl = async (key, contentType) => {
@@ -93,12 +128,28 @@ export const getPresignedPutUrl = async (key, contentType) => {
 };
 
 /**
- * Generates a presigned URL for downloading/viewing a file from R2
+ * Generates a presigned URL for downloading/viewing a file from R2.
+ *
+ * Phase 0: when `contentType` / `filename` are supplied, the URL is
+ * signed with ResponseContentType and a `Content-Disposition: attachment`
+ * header, so the file downloads instead of rendering inline in a
+ * browser — an HTML/SVG file that slipped through validation cannot
+ * execute as a web page from this URL. `options` may also be a plain
+ * number (the old `expiresIn` positional form) for backward compatibility.
  */
-export const getPresignedGetUrl = async (key, expiresIn = 3600) => {
+export const getPresignedGetUrl = async (key, options = 3600) => {
+  const opts = typeof options === 'number' ? { expiresIn: options } : options;
+  const { expiresIn = 3600, contentType, filename } = opts;
+  const safeFilename = filename
+    ? String(filename).replace(/["\\\r\n]/g, '')
+    : null;
   const command = new GetObjectCommand({
     Bucket: env.cfR2.bucket,
     Key: key,
+    ...(contentType ? { ResponseContentType: contentType } : {}),
+    ...(safeFilename
+      ? { ResponseContentDisposition: `attachment; filename="${safeFilename}"` }
+      : {}),
   });
 
   return await getSignedUrl(s3Client, command, { expiresIn });
