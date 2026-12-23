@@ -140,7 +140,10 @@ export const extractionWorker = new Worker(
       const fileHash = crypto.createHash('sha256').update(fileBuffer).digest('hex');
 
       // Check if there is an existing fully processed document with this hash
+      // scoped to this user only — a global lookup would leak another
+      // user's processed document to anyone who uploads the same file.
       const existingDoc = await Document.findOne({
+        userId: doc.userId,
         fileHash,
         processingStatus: 'ready',
         knowledgeCacheStatus: 'ready'
