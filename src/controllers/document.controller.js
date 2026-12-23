@@ -1,6 +1,5 @@
 import { asyncHandler } from '../utils/asyncHandler.js';
 import { AppError } from '../utils/AppError.js';
-import crypto from 'crypto';
 import { subscribeToProgress, unsubscribeFromProgress } from '../config/redisPubSub.js';
 import User from '../models/User.model.js';
 import Document from '../models/Document.model.js';
@@ -11,6 +10,7 @@ import FlashcardDeck from '../models/FlashcardDeck.model.js';
 import StudentProfile from '../models/StudentProfile.model.js';
 import MasteryConcept from '../models/MasteryConcept.model.js';
 import * as StorageService from '../services/storage.service.js';
+import { resolveUploadType, verifyUploadedObject, contentTypeForDocument } from '../services/fileValidation.service.js';
 import { extractionQueue } from '../queues/document.queue.js';
 import { env } from '../config/env.js';
 import { deleteCached, CACHE_KEYS } from '../utils/cache.js';
@@ -18,181 +18,14 @@ import { canConfirmUpload, isOwnedUploadSession } from '../utils/uploadSession.j
 import { getDailyUploadLimit, resetDailyUploadQuota } from '../services/quota.service.js';
 
 /**
- * Handles document upload, R2 storage, and background task queuing 
+ * Handles document upload, R2 storage, and background task queuing
+ *
+ * Phase 0 note: the legacy multer `uploadDocument` handler was deleted
+ * (security/file-validation-gate). Its route returns 410 Gone, it trusted
+ * `file.mimetype`, and it contained a global hash-dedup copy. All uploads
+ * now go through the presigned / multipart paths, which are validated by
+ * src/services/fileValidation.service.js before the worker is queued.
  */
-
-export const uploadDocument = asyncHandler(async (req, res) => {
-  const userId = req.user.id;
-  const file = req.file;
-
-  if (!file) {
-    throw new AppError('No file uploaded', 400);
-  }
-
-  // 1. Determine type based on mimetype
-  const isPdf = file.mimetype === 'application/pdf';
-  const type = isPdf ? 'pdf' : 'image';
-  const countField = isPdf ? 'uploadCount.pdf' : 'uploadCount.image';
-
-  const userRecord = await User.findById(userId);
-  if (!userRecord) throw new AppError('User not found', 404);
-  const resetUser = await resetDailyUploadQuota(userId);
-  const quotaUser = resetUser || userRecord;
-
-  const plan = quotaUser.plan || 'free';
-
-  // ── Step 1: Compute hash and run duplicate check BEFORE touching any counter.
-  // Old order was: increment → check duplicate → rollback on duplicate (rollback was missing!).
-  // A user uploading a duplicate would silently burn a daily quota slot.
-  const fileHash = crypto.createHash('sha256').update(file.buffer).digest('hex');
-
-  const duplicateForUser = await Document.findOne({ userId, fileHash });
-  if (duplicateForUser) {
-    throw new AppError("This document has already been uploaded to your library.", 400);
-  }
-
-  // ── Step 2: Size validation (no DB writes yet)
-  if (isPdf) {
-    const sizeLimits = { free: 10, plus: 25, pro: 50 };
-    const maxSize = (sizeLimits[plan] ?? sizeLimits.free) * 1024 * 1024;
-    if (file.size > maxSize) {
-      throw new AppError(`PDF files must be under ${sizeLimits[plan] ?? sizeLimits.free}MB for your ${plan.toUpperCase()} plan.`, 400);
-    }
-  } else {
-    if (file.size > 10 * 1024 * 1024) {
-      throw new AppError('Image notes must be under 10MB.', 400);
-    }
-  }
-
-  // ── Step 3: Atomic counter increment — check-and-set in a single DB round-trip.
-  // The old pattern (read → check → separate write) had a race condition: two concurrent
-  // uploads from the same user could both pass the limit check before either incremented.
-  // findOneAndUpdate with $lt makes the check and the increment one atomic operation.
-  let user;
-  if (isPdf) {
-    const isDev = env.nodeEnv === 'development';
-    const isUnlimited = isDev || quotaUser.role === 'admin' || plan === 'pro';
-
-    if (isUnlimited) {
-      user = await User.findByIdAndUpdate(
-        userId,
-        { $inc: { 'uploadCount.pdf': 1 }, $set: { lastUploadDate: new Date() } },
-        { returnDocument: 'after' }
-      );
-    } else {
-      const limit = plan === 'plus' ? 10 : 5;
-      user = await User.findOneAndUpdate(
-        { _id: userId, 'uploadCount.pdf': { $lt: limit } },
-        { $inc: { 'uploadCount.pdf': 1 }, $set: { lastUploadDate: new Date() } },
-        { returnDocument: 'after' }
-      );
-      if (!user) {
-        throw new AppError(`You've reached your maximum daily limit of ${limit} PDF uploads for the ${plan.toUpperCase()} plan.`, 429);
-      }
-    }
-  } else {
-    // Images: no upload limit — just increment
-    user = await User.findByIdAndUpdate(
-      userId,
-      { $inc: { 'uploadCount.image': 1 }, $set: { lastUploadDate: new Date() } },
-      { returnDocument: 'after' }
-    );
-  }
-
-  // Check for duplicate in cache
-  const existingDoc = await Document.findOne({
-    fileHash,
-    processingStatus: 'ready',
-  });
-
-  if (existingDoc) {
-    const document = await Document.create({
-      userId,
-      title: req.body.title || file.originalname,
-      subject: req.body.subject,
-      type,
-      fileUrl: existingDoc.fileUrl,
-      fileKey: existingDoc.fileKey,
-      fileHash,
-      processingStatus: 'ready',
-      processingStage: 'ready',
-      rawText: existingDoc.rawText,
-      chunks: existingDoc.chunks,
-      chunkEmbeddings: existingDoc.chunkEmbeddings,
-      totalChunks: existingDoc.totalChunks,
-      topics: existingDoc.topics,
-      summary: existingDoc.summary,
-      detailedSummary: existingDoc.detailedSummary,
-      aiUnderstandingFailed: existingDoc.aiUnderstandingFailed,
-      knowledgeCacheStatus: existingDoc.knowledgeCacheStatus,
-      knowledgeCache: existingDoc.knowledgeCache,
-      conceptMapStatus: existingDoc.conceptMapStatus,
-      conceptMap: existingDoc.conceptMap,
-    });
-
-    return res.status(200).json({
-      documentId: document._id,
-      status: 'ready',
-      message: "BRAUDLE already knows this document! Loaded instantly from ingestion cache.",
-    });
-  }
-
-  // 2. Prepare storage key
-  const sanitizedName = StorageService.sanitizeFilename(file.originalname);
-  const fileKey = `uploads/${userId}/${Date.now()}-${sanitizedName}`;
-
-  let fileUrl;
-  let document;
-
-  try {
-    // 3. Upload to Cloudflare R2
-    fileUrl = await StorageService.uploadToR2(file.buffer, fileKey, file.mimetype);
-
-    // 4. Create Document record in MongoDB
-    document = await Document.create({
-      userId,
-      title: req.body.title || file.originalname,
-      subject: req.body.subject,
-      type,
-      fileUrl,
-      fileKey,
-      fileHash,
-      processingStatus: 'pending',
-    });
-
-    // 5. Queue the background processing job
-    await extractionQueue.add('process-document', {
-      documentId: document._id,
-      fileKey: document.fileKey,
-      userId: document.userId,
-      plan: quotaUser.plan || 'free'
-    }, {
-      jobId: `document-${document._id}`,
-      attempts: 2,
-      backoff: { type: 'exponential', delay: 5000 },
-      timeout: 300000 // 5 minutes
-    });
-
-    return res.status(202).json({
-      documentId: document._id,
-      status: 'pending',
-      message: "Upload complete! BRAUDLE is studying your notes in the background now.",
-    });
-  } catch (error) {
-    // Rollback: decrement counter and cleanup created resources on failure
-    await User.findByIdAndUpdate(userId, { $inc: { [countField]: -1 } });
-    
-    if (fileUrl) {
-      await StorageService.deleteFromR2(fileKey);
-    }
-    
-    if (document) {
-      await Document.findByIdAndDelete(document._id);
-    }
-    
-    throw error;
-  }
-});
 
 export const getDocuments = asyncHandler(async (req, res) => {
   const documents = await Document.find({ userId: req.user.id })
@@ -310,9 +143,12 @@ export const getPresignedUrl = asyncHandler(async (req, res) => {
   const userId = req.user.id;
   const { title, subject, filename, contentType, fileHash } = req.body;
 
-  // Determine type based on contentType or filename extension
-  const isPdf = contentType === 'application/pdf' || filename.toLowerCase().endsWith('.pdf');
-  const type = isPdf ? 'pdf' : 'image';
+  // Phase 0: content type + extension must agree with the allowlist.
+  // Zod already rejected non-allowlisted types; this cross-checks the
+  // filename extension against the type (a .html file claiming to be a
+  // PDF is rejected here, before any Document or R2 key is created).
+  const { type } = resolveUploadType(contentType, filename);
+  const isPdf = type === 'pdf';
 
   // Instant deduplication check (bypasses R2 upload and daily limits)
   if (fileHash) {
@@ -325,43 +161,16 @@ export const getPresignedUrl = asyncHandler(async (req, res) => {
       throw new AppError("This document has already been uploaded to your library.", 400);
     }
 
-    const existingDoc = await Document.findOne({
-      fileHash,
-      processingStatus: 'ready',
-    });
-
-    if (existingDoc) {
-      const document = await Document.create({
-        userId,
-        title: title || filename,
-        subject,
-        type,
-        fileUrl: existingDoc.fileUrl,
-        fileKey: existingDoc.fileKey,
-        fileHash,
-        processingStatus: 'ready',
-        processingStage: 'ready',
-        rawText: existingDoc.rawText,
-        chunks: existingDoc.chunks,
-        chunkEmbeddings: existingDoc.chunkEmbeddings,
-        totalChunks: existingDoc.totalChunks,
-        topics: existingDoc.topics,
-        summary: existingDoc.summary,
-        detailedSummary: existingDoc.detailedSummary,
-        aiUnderstandingFailed: existingDoc.aiUnderstandingFailed,
-        knowledgeCacheStatus: existingDoc.knowledgeCacheStatus,
-        knowledgeCache: existingDoc.knowledgeCache,
-        conceptMapStatus: existingDoc.conceptMapStatus,
-        conceptMap: existingDoc.conceptMap,
-      });
-
-      return res.status(200).json({
-        documentId: document._id,
-        status: 'ready',
-        message: "BRAUDLE already knows this document! Loaded instantly from ingestion cache.",
-        cached: true,
-      });
-    }
+    // Phase 0: the dedup lookup below used to be GLOBAL — any user who
+    // sent the SHA-256 of a public file (a textbook, a past paper) was
+    // handed a copy of another student's fully processed document
+    // (rawText, chunks, summaries, knowledge cache). That cross-user
+    // copy is deleted. Only the caller's own documents are ever matched
+    // here; the worker's dedup is still global (see the Phase 0 summary
+    // — that instance is flagged as a follow-up, not fixed here).
+    // NOTE: a client-supplied fileHash is unverified at this point. A
+    // wrong hash only affects this user's own instant-copy check; the
+    // worker recomputes the real SHA-256 and that is authoritative.
   }
 
   const countField = isPdf ? 'uploadCount.pdf' : 'uploadCount.image';
@@ -445,6 +254,31 @@ export const confirmUpload = asyncHandler(async (req, res) => {
   const isPdf = document.type === 'pdf';
   const countField = isPdf ? 'uploadCount.pdf' : 'uploadCount.image';
 
+  // ── Phase 0 file-validation gate ──────────────────────────────────────
+  // Before claiming quota or queueing the worker, prove the file in R2
+  // is what the client claimed: it exists, it is within the plan size
+  // limit, its stored Content-Type matches, and its first 4 KB sniff
+  // as that type (magic bytes). On failure the untrusted object is
+  // deleted, the document is marked failed, and nothing is queued or
+  // charged. This runs BEFORE the atomic claim below, so a rejected
+  // upload costs the user no quota slot.
+  try {
+    await verifyUploadedObject({
+      key: document.fileKey,
+      document,
+      plan,
+      role: quotaUser.role,
+      isDev: env.nodeEnv === 'development',
+    });
+  } catch (verifyErr) {
+    await StorageService.deleteFromR2(document.fileKey).catch(() => {});
+    await Document.findOneAndUpdate(
+      { _id: documentId, userId },
+      { $set: { processingStatus: 'failed', processingStage: 'failed', processingError: verifyErr.message } }
+    );
+    throw verifyErr;
+  }
+
   const isUnlimitedPdf = !isPdf
     || env.nodeEnv === 'development'
     || quotaUser.role === 'admin'
@@ -468,6 +302,13 @@ export const confirmUpload = asyncHandler(async (req, res) => {
       $set: {
         uploadState: 'completed',
         uploadConfirmedAt: new Date(),
+        // NOTE (Phase 0): a client-supplied fileHash is UNVERIFIED — it
+        // is stored here only as a placeholder, because startup orphan
+        // cleanup (server.js) deletes pending documents with no fileHash,
+        // and a confirmed upload must survive a restart while it waits
+        // in the queue. The worker recomputes SHA-256 from the downloaded
+        // bytes and overwrites this value when the document becomes
+        // ready; that recomputed hash is the authoritative one.
         ...(fileHash ? { fileHash } : {}),
       },
     },
@@ -535,8 +376,11 @@ export const initiateMultipart = asyncHandler(async (req, res) => {
   const userId = req.user.id;
   const { title, subject, filename, contentType } = req.body;
 
-  const isPdf = contentType === 'application/pdf' || filename.toLowerCase().endsWith('.pdf');
-  const type = isPdf ? 'pdf' : 'image';
+  // Phase 0: same allowlist cross-check as the single-file presign path.
+  // Zod already rejected non-allowlisted types; this checks the filename
+  // extension against the type, before any quota is charged.
+  const { type } = resolveUploadType(contentType, filename);
+  const isPdf = type === 'pdf';
   const countField = isPdf ? 'uploadCount.pdf' : 'uploadCount.image';
 
   let user;
@@ -696,6 +540,36 @@ export const completeMultipart = asyncHandler(async (req, res) => {
   // Complete the upload on R2
   const fileUrl = await StorageService.completeMultipartUpload(fileKey, uploadId, parts);
 
+  // ── Phase 0 file-validation gate ──────────────────────────────────────
+  // Same gate as confirmUpload, run after R2 assembles the object but
+  // BEFORE the document is claimed and the worker is queued. The
+  // HeadObject size check here is also the total-size cap for the
+  // multipart upload (the parts themselves are 5 MB+ each, so a part
+  // count cap alone cannot bound the total). On failure the assembled
+  // object is deleted, the document is marked failed, and the quota
+  // slot charged at initiate time is refunded.
+  const verifyUser = await User.findById(userId);
+  const verifyPlan = verifyUser?.plan || 'free';
+  const isPdfForGate = document.type === 'pdf';
+  const countFieldForGate = isPdfForGate ? 'uploadCount.pdf' : 'uploadCount.image';
+  try {
+    await verifyUploadedObject({
+      key: fileKey,
+      document,
+      plan: verifyPlan,
+      role: verifyUser?.role,
+      isDev: env.nodeEnv === 'development',
+    });
+  } catch (verifyErr) {
+    await StorageService.deleteFromR2(fileKey).catch(() => {});
+    await Document.findOneAndUpdate(
+      { _id: documentId, userId },
+      { $set: { processingStatus: 'failed', processingStage: 'failed', processingError: verifyErr.message } }
+    );
+    await User.findByIdAndUpdate(userId, { $inc: { [countFieldForGate]: -1 } });
+    throw verifyErr;
+  }
+
   // Claim completion atomically so concurrent retries cannot enqueue duplicate jobs.
   const completedDocument = await Document.findOneAndUpdate(
     {
@@ -850,6 +724,7 @@ export const getDocumentConceptMap = asyncHandler(async (req, res) => {
 Analyze the following document topics and key concepts and structure them into a hierarchical learning map (Subject ➔ Chapters/Topics ➔ Concepts).
 
 Subject Title: "${document.title}"
+
 Exam/Major Topics: ${JSON.stringify(examTopics)}
 Key Concepts: ${JSON.stringify(concepts.map(c => ({ name: c.name, explanation: c.explanation })))}
 
@@ -1062,8 +937,9 @@ export const getDocumentProgressStream = asyncHandler(async (req, res) => {
 
       // 2. Subscribe through the shared pub/sub client
       writeFn = (message) => {
-        if (res.writableEnded) return;
-        res.write(`data: ${message}\n\n`);
+        if (!res.writableEnded) {
+          res.write(`data: ${message}\n\n`);
+        }
 
         try {
           const parsed = JSON.parse(message);
@@ -1078,7 +954,7 @@ export const getDocumentProgressStream = asyncHandler(async (req, res) => {
       await subscribeToProgress(channel, writeFn);
 
     } catch (err) {
-      console.error(`[SSE STREAM] Error setting up progress stream for doc ${id}:`, err);
+      console.error(`[SSE STREAM] Error setting up progress stream for doc ${id}:`, err.message);
       if (!res.writableEnded) {
         res.write(`data: ${JSON.stringify({ error: err.message })}\n\n`);
         endStream();
@@ -1181,7 +1057,7 @@ export const generateConceptFlashcards = asyncHandler(async (req, res) => {
   const profileCards = normalizedCards.map(fc => ({
     documentId: document._id,
     documentTitle: document.title,
-    topic: fc.topic || 'General',
+    topic: fc.topic || conceptName,
     front: fc.front,
     back: fc.back
   }));
@@ -1229,7 +1105,16 @@ export const getDocumentViewUrl = asyncHandler(async (req, res) => {
     throw new AppError('Document not found or access denied', 404);
   }
 
-  const viewUrl = await StorageService.getPresignedGetUrl(document.fileKey);
+  // Phase 0: the view URL is signed with the validated content type and
+  // a Content-Disposition: attachment header, so the file downloads
+  // instead of rendering inline in a browser. The filename comes from
+  // the stored (sanitised) R2 key, never from a client string.
+  const viewContentType = contentTypeForDocument(document);
+  const storedFilename = String(document.fileKey || '').split('/').pop() || 'document';
+  const viewUrl = await StorageService.getPresignedGetUrl(document.fileKey, {
+    contentType: viewContentType,
+    filename: storedFilename,
+  });
 
   return res.status(200).json({
     status: 'success',

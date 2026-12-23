@@ -2,7 +2,23 @@ import { z } from 'zod';
 
 /**
  * Validator for document upload metadata
+ *
+ * Phase 0 (security/file-validation-gate): the content type is an allowlist,
+ * not a free-form string. Only the types the pipeline can actually parse
+ * (PDF + the three image formats Groq Vision handles) are accepted here.
+ * The byte-level check happens in confirmUpload / completeMultipart
+ * (see src/services/fileValidation.service.js) — a client can lie about
+ * contentType, so this schema alone is not the validation.
  */
+export const ALLOWED_UPLOAD_CONTENT_TYPES = [
+  'application/pdf',
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+];
+
+export const ALLOWED_UPLOAD_EXTENSIONS = ['.pdf', '.png', '.jpg', '.jpeg', '.webp'];
+
 export const uploadSchema = z.object({
   title: z.string()
     .min(1, 'Title is required')
@@ -22,9 +38,14 @@ export const getPresignedUrlSchema = z.object({
     .optional()
     .or(z.literal('')),
   filename: z.string()
-    .min(1, 'Filename is required'),
-  contentType: z.string()
-    .min(1, 'Content type is required'),
+    .min(1, 'Filename is required')
+    .refine(
+      (name) => /\.(pdf|png|jpe?g|webp)$/i.test(name),
+      'Filename must end in .pdf, .png, .jpg, .jpeg or .webp'
+    ),
+  contentType: z.enum(ALLOWED_UPLOAD_CONTENT_TYPES, {
+    error: 'Only PDF, PNG, JPEG and WebP files are allowed',
+  }),
   fileHash: z.string()
     .optional(),
 });
@@ -37,7 +58,7 @@ export const confirmUploadSchema = z.object({
 export const presignPartsSchema = z.object({
   uploadId: z.string().min(1, 'Upload ID is required'),
   fileKey: z.string().min(1, 'File key is required'),
-  partNumbers: z.array(z.number().int().min(1)).min(1, 'At least one part number is required'),
+  partNumbers: z.array(z.number().int().min(1)).min(1, 'At least one part number is required').max(100, 'At most 100 parts are allowed'),
 });
 
 export const completeMultipartSchema = z.object({
@@ -60,11 +81,12 @@ export const completeMultipartSchema = z.object({
         ETag: z.string().min(1, 'ETag is required'),
       })
     )
-  ).min(1, 'At least one part is required'),
+  ).min(1, 'At least one part is required').max(100, 'At most 100 parts are allowed'),
 });
 
 export const abortMultipartSchema = z.object({
   documentId: z.string().min(1, 'Document ID is required'),
   uploadId: z.string().min(1, 'Upload ID is required'),
   fileKey: z.string().min(1, 'File key is required'),
-});
+});
+
