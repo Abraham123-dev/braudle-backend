@@ -11,3 +11,14 @@ export const canConfirmUpload = (document) => (
   && !document?.uploadConfirmedAt
   && document?.processingStatus === 'pending'
 );
+
+/**
+ * A multipart session is resumable only while the document still holds its
+ * R2 uploadId and has not been completed or aborted. (Whether R2 still
+ * holds the session is checked live via ListParts in getUploadStatus —
+ * this helper only reads the Mongo record.)
+ */
+export const isActiveMultipartSession = (document) => (
+  document?.uploadState === 'presigned'
+  && Boolean(document?.multipartUploadId)
+);

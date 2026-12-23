@@ -48,6 +48,10 @@ export const getPresignedUrlSchema = z.object({
   }),
   fileHash: z.string()
     .optional(),
+  // Multipart only: how many parts the client will upload in total.
+  // Lets the server report missing part numbers for resume. Ignored by
+  // the single-file presigned path. S3 caps a multipart upload at 10,000 parts.
+  totalParts: z.number().int().min(1).max(10000).optional(),
 });
 
 export const confirmUploadSchema = z.object({

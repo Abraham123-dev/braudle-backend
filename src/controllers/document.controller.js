@@ -14,7 +14,7 @@ import { resolveUploadType, verifyUploadedObject, contentTypeForDocument } from 
 import { extractionQueue } from '../queues/document.queue.js';
 import { env } from '../config/env.js';
 import { deleteCached, CACHE_KEYS } from '../utils/cache.js';
-import { canConfirmUpload, isOwnedUploadSession } from '../utils/uploadSession.js';
+import { canConfirmUpload, isActiveMultipartSession, isOwnedUploadSession } from '../utils/uploadSession.js';
 import { getDailyUploadLimit, resetDailyUploadQuota } from '../services/quota.service.js';
 
 /**
@@ -28,7 +28,27 @@ import { getDailyUploadLimit, resetDailyUploadQuota } from '../services/quota.se
  */
 
 export const getDocuments = asyncHandler(async (req, res) => {
-  const documents = await Document.find({ userId: req.user.id })
+  // Library cards are only for uploads that actually completed. A document
+  // whose upload never completed (still presigned/aborted, still pending,
+  // never confirmed) has no content to study, so it must not appear as a
+  // library card — the frontend resumes such an upload through
+  // GET /api/documents/:id/upload-status instead. Confirmed documents
+  // (uploadState 'completed', even while still pending/processing) ARE
+  // returned, as are failed ones — a failed card is existing behaviour
+  // the user can see and delete. getDocuments is only called by the
+  // GET /api/documents library route (verified by repo search: no other
+  // backend caller), so this filter cannot affect sessions, quizzes,
+  // or the dashboard (which only reads documents with misconceptions).
+  const documents = await Document.find({
+    userId: req.user.id,
+    $nor: [
+      {
+        uploadState: { $ne: 'completed' },
+        processingStatus: 'pending',
+        uploadConfirmedAt: { $exists: false },
+      },
+    ],
+  })
     .select('-rawText -chunks -chunkEmbeddings -knowledgeCache -conceptMap -detailedSummary')
     .sort({ createdAt: -1 })
     .lean(); // Return plain JS objects — faster than Mongoose documents for read-only lists
@@ -71,6 +91,80 @@ export const getDocumentStatus = asyncHandler(async (req, res) => {
     // Returned once stage reaches 'ready' — frontend uses these to render the welcome card
     topics: document.topics,
     summary: document.summary,
+  });
+});
+
+/**
+ * Reports the state of a document's upload session so the frontend can
+ * resume an interrupted multipart upload instead of starting over.
+ * GET /api/documents/:id/upload-status
+ *
+ * For an active multipart session it lists the parts R2 already has
+ * (ListParts — part numbers + ETags actually stored), so the frontend
+ * only needs to re-presign and re-upload the missing ones. `totalParts`
+ * is returned when the frontend supplied it at initiate time, together
+ * with the derived `missingPartNumbers`.
+ */
+export const getUploadStatus = asyncHandler(async (req, res) => {
+  // Never cache: the part list changes as parts land in R2.
+  res.set('Cache-Control', 'no-store');
+
+  const document = await Document.findById(req.params.id)
+    .select('userId title type fileKey fileUrl multipartUploadId totalParts uploadState uploadConfirmedAt processingStatus processingStage processingError createdAt');
+
+  if (!document) throw new AppError('Document not found', 404);
+  if (document.userId.toString() !== req.user.id) throw new AppError('Forbidden: Access denied', 403);
+
+  const hasActiveSession = isActiveMultipartSession(document);
+  let uploadedParts = [];
+  let sessionExpired = false;
+
+  if (hasActiveSession) {
+    try {
+      uploadedParts = await StorageService.listMultipartParts(document.fileKey, document.multipartUploadId);
+    } catch (err) {
+      // R2 drops multipart sessions (e.g. bucket lifecycle abort, or the
+      // upload was completed/aborted out of band). The document record
+      // survives, but there is nothing left to resume on R2.
+      if (err?.name === 'NoSuchUpload' || err?.Code === 'NoSuchUpload') {
+        sessionExpired = true;
+      } else {
+        throw err;
+      }
+    }
+  }
+
+  const uploadedPartNumbers = uploadedParts.map((p) => p.partNumber).sort((a, b) => a - b);
+  const totalParts = document.totalParts || null;
+  const missingPartNumbers = totalParts
+    ? Array.from({ length: totalParts }, (_, i) => i + 1).filter((n) => !uploadedPartNumbers.includes(n))
+    : [];
+
+  return res.status(200).json({
+    documentId: document._id,
+    title: document.title,
+    type: document.type,
+    fileKey: document.fileKey,
+    fileUrl: document.fileUrl,
+    uploadState: document.uploadState,
+    processingStatus: document.processingStatus,
+    processingStage: document.processingStage,
+    ...(document.processingStatus === 'failed' && document.processingError
+      ? { processingError: document.processingError }
+      : {}),
+    uploadConfirmedAt: document.uploadConfirmedAt || null,
+    // True only while a multipart session is live on BOTH sides (Mongo
+    // record + R2). Single-file presigned uploads have no multipart
+    // session: retry the PUT while its 15-minute URL is valid instead.
+    hasActiveSession: hasActiveSession && !sessionExpired,
+    sessionExpired,
+    resumable: hasActiveSession && !sessionExpired,
+    uploadId: document.multipartUploadId || null,
+    uploadedParts,
+    uploadedPartNumbers,
+    totalParts,
+    totalPartsKnown: totalParts !== null,
+    missingPartNumbers,
   });
 });
 
@@ -232,6 +326,31 @@ export const confirmUpload = asyncHandler(async (req, res) => {
     throw new AppError('Document not found', 404);
   }
 
+  // A document whose validation already failed is not "already confirmed"
+  // — report the failure honestly instead of the generic confirmed message.
+  if (document.processingStatus === 'failed') {
+    return res.status(200).json({
+      documentId: document._id,
+      status: 'failed',
+      ...(document.processingError ? { processingError: document.processingError } : {}),
+      message: 'Upload failed validation and was not confirmed.',
+      idempotent: true,
+    });
+  }
+
+  // A multipart upload is completed via /multipart/complete, not here.
+  // Confirming one early would run the validation gate against a key
+  // whose object does not exist yet (parts are not assembled), mark the
+  // document failed, and destroy a resumable session.
+  if (document.multipartUploadId && document.uploadState !== 'completed') {
+    throw new AppError(
+      document.uploadState === 'aborted'
+        ? 'Upload session was aborted. Initiate a new upload to retry.'
+        : 'This document uses a multipart upload. Resume it via GET /api/documents/:id/upload-status and complete it via POST /api/documents/multipart/complete.',
+      400
+    );
+  }
+
   // A retry after confirmation is safe and returns the existing state without
   // consuming another quota slot or adding another job.
   if (!canConfirmUpload(document)) {
@@ -374,7 +493,7 @@ export const confirmUpload = asyncHandler(async (req, res) => {
  */
 export const initiateMultipart = asyncHandler(async (req, res) => {
   const userId = req.user.id;
-  const { title, subject, filename, contentType } = req.body;
+  const { title, subject, filename, contentType, totalParts } = req.body;
 
   // Phase 0: same allowlist cross-check as the single-file presign path.
   // Zod already rejected non-allowlisted types; this checks the filename
@@ -442,6 +561,8 @@ export const initiateMultipart = asyncHandler(async (req, res) => {
       fileUrl,
       fileKey,
       multipartUploadId: uploadId,
+      // Stored so GET /:id/upload-status can report missing part numbers.
+      ...(totalParts ? { totalParts } : {}),
       uploadState: 'presigned',
       processingStatus: 'pending',
     });
@@ -504,19 +625,30 @@ export const completeMultipart = asyncHandler(async (req, res) => {
   }
 
   if (document.uploadState === 'completed' && document.processingStatus === 'pending') {
-    const user = await User.findById(userId);
-    const plan = user?.plan || 'free';
-    await extractionQueue.add('process-document', {
-      documentId: document._id,
-      fileKey: document.fileKey,
-      userId: document.userId,
-      plan,
-    }, {
-      jobId: `document-${document._id}`,
-      attempts: 2,
-      backoff: { type: 'exponential', delay: 5000 },
-      timeout: 300000,
-    });
+    // Idempotent retry: the first attempt may have claimed the document
+    // but crashed before queueing the worker job, so re-queueing here is
+    // the recovery path. BullMQ dedupes on jobId, so this cannot enqueue
+    // a second job for the same document — and if queueing fails (e.g.
+    // Redis is briefly down) the retry must still answer 200 with the
+    // existing result, not a 500; the job can be re-queued by a later
+    // retry. No quota is touched on this path: it was charged at initiate.
+    try {
+      const user = await User.findById(userId);
+      const plan = user?.plan || 'free';
+      await extractionQueue.add('process-document', {
+        documentId: document._id,
+        fileKey: document.fileKey,
+        userId: document.userId,
+        plan,
+      }, {
+        jobId: `document-${document._id}`,
+        attempts: 2,
+        backoff: { type: 'exponential', delay: 5000 },
+        timeout: 300000,
+      });
+    } catch (queueErr) {
+      console.error(`[COMPLETE MULTIPART] Idempotent re-queue failed for doc ${document._id}:`, queueErr.message);
+    }
 
     return res.status(200).json({
       documentId: document._id,
@@ -528,6 +660,17 @@ export const completeMultipart = asyncHandler(async (req, res) => {
   }
 
   if (document.uploadState === 'completed' || document.processingStatus !== 'pending') {
+    // A validation failure is not "already completed" — report it honestly.
+    if (document.processingStatus === 'failed') {
+      return res.status(200).json({
+        documentId: document._id,
+        status: 'failed',
+        fileUrl: document.fileUrl,
+        ...(document.processingError ? { processingError: document.processingError } : {}),
+        message: 'Multipart upload failed validation and was not completed.',
+        idempotent: true,
+      });
+    }
     return res.status(200).json({
       documentId: document._id,
       status: document.processingStatus,
@@ -537,8 +680,30 @@ export const completeMultipart = asyncHandler(async (req, res) => {
     });
   }
 
-  // Complete the upload on R2
-  const fileUrl = await StorageService.completeMultipartUpload(fileKey, uploadId, parts);
+  // An aborted session has no parts left on R2 (abort deletes them), so
+  // completing it can never succeed — the client must initiate a new one.
+  if (document.uploadState === 'aborted') {
+    throw new AppError('Upload session was aborted. Initiate a new multipart upload to retry.', 400);
+  }
+
+  // Complete the upload on R2. If a previous attempt already assembled
+  // the object but crashed before the atomic claim below, R2 answers
+  // NoSuchUpload for the spent uploadId — the assembled object is still
+  // there, so continue with it instead of failing the retry.
+  let fileUrl;
+  try {
+    fileUrl = await StorageService.completeMultipartUpload(fileKey, uploadId, parts);
+  } catch (r2Err) {
+    const isNoSuchUpload = r2Err?.name === 'NoSuchUpload' || r2Err?.Code === 'NoSuchUpload';
+    if (!isNoSuchUpload) throw r2Err;
+    try {
+      await StorageService.headObject(fileKey);
+    } catch {
+      throw r2Err;
+    }
+    const publicDomain = env.cfR2.publicUrl.replace(/^https?:\/\//, '');
+    fileUrl = `https://${publicDomain}/${fileKey}`;
+  }
 
   // ── Phase 0 file-validation gate ──────────────────────────────────────
   // Same gate as confirmUpload, run after R2 assembles the object but
@@ -628,7 +793,13 @@ export const completeMultipart = asyncHandler(async (req, res) => {
 });
 
 /**
- * Aborts a multipart upload session, clearing memory and resetting rate limits
+ * Aborts a multipart upload session and refunds the quota slot charged at
+ * initiate time. The document is left resumable, not failed: uploadState
+ * becomes 'aborted' while processingStatus stays 'pending' — only a real
+ * validation/processing failure may set processingStatus to 'failed'.
+ * (The R2 session itself is gone after abort, so "resume" means starting
+ * a fresh multipart session for the same file, not re-presigning the old
+ * uploadId.)
  */
 export const abortMultipart = asyncHandler(async (req, res) => {
   const userId = req.user.id;
@@ -637,6 +808,16 @@ export const abortMultipart = asyncHandler(async (req, res) => {
   const document = await Document.findOne({ _id: documentId, userId });
   if (!document) {
     throw new AppError('Document not found', 404);
+  }
+
+  // Re-aborting an already-aborted session is a no-op success — and it
+  // must NOT refund the quota a second time (the first abort refunded it).
+  if (document.uploadState === 'aborted') {
+    return res.status(200).json({
+      success: true,
+      message: 'Multipart upload was already aborted.',
+      idempotent: true,
+    });
   }
 
   if (
@@ -656,10 +837,14 @@ export const abortMultipart = asyncHandler(async (req, res) => {
     console.error('Error aborting multipart on R2:', r2Err);
   }
 
-  // Rollback MongoDB document and counter
+  // Roll back the MongoDB document and the quota slot charged at initiate.
+  // NOTE (resumable uploads): an abort is NOT a failure. processingStatus
+  // stays 'pending' and processingStage is untouched. The document record
+  // survives so the frontend can show the aborted upload and start a fresh
+  // session for the same file.
   await Document.findOneAndUpdate(
     { _id: documentId, userId, uploadState: 'presigned' },
-    { $set: { uploadState: 'aborted', processingStatus: 'failed', processingStage: 'failed' } }
+    { $set: { uploadState: 'aborted' } }
   );
   await User.findByIdAndUpdate(userId, { $inc: { [countField]: -1 } });
 

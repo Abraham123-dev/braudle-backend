@@ -8,6 +8,7 @@ import {
   UploadPartCommand,
   CompleteMultipartUploadCommand,
   AbortMultipartUploadCommand,
+  ListPartsCommand,
 } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { env } from '../config/env.js';
@@ -215,4 +216,41 @@ export const abortMultipartUpload = async (key, uploadId) => {
   });
 
   await s3Client.send(command);
+};
+
+/**
+ * Resumable uploads: list the parts R2 already has for a multipart
+ * session, so the frontend can re-presign and re-upload only the missing
+ * ones. Returns the stored parts sorted by part number:
+ * [{ partNumber, etag, size, lastModified }]. Paginates past 1000 parts.
+ * Throws NoSuchUpload when R2 no longer holds the session.
+ */
+export const listMultipartParts = async (key, uploadId) => {
+  const parts = [];
+  let partNumberMarker;
+  let isTruncated = true;
+
+  while (isTruncated) {
+    const command = new ListPartsCommand({
+      Bucket: env.cfR2.bucket,
+      Key: key,
+      UploadId: uploadId,
+      MaxParts: 1000,
+      ...(partNumberMarker ? { PartNumberMarker: partNumberMarker } : {}),
+    });
+
+    const response = await s3Client.send(command);
+    for (const part of response.Parts ?? []) {
+      parts.push({
+        partNumber: part.PartNumber,
+        etag: part.ETag,
+        size: part.Size,
+        lastModified: part.LastModified,
+      });
+    }
+    isTruncated = response.IsTruncated;
+    partNumberMarker = response.NextPartNumberMarker;
+  }
+
+  return parts.sort((a, b) => a.partNumber - b.partNumber);
 };
