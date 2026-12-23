@@ -44,7 +44,7 @@ export const getPresignedUrlSchema = z.object({
       'Filename must end in .pdf, .png, .jpg, .jpeg or .webp'
     ),
   contentType: z.enum(ALLOWED_UPLOAD_CONTENT_TYPES, {
-    errorMap: () => ({ message: 'Only PDF, PNG, JPEG and WebP files are allowed' }),
+    error: 'Only PDF, PNG, JPEG and WebP files are allowed',
   }),
   fileHash: z.string()
     .optional(),
@@ -89,3 +89,4 @@ export const abortMultipartSchema = z.object({
   uploadId: z.string().min(1, 'Upload ID is required'),
   fileKey: z.string().min(1, 'File key is required'),
 });
+
