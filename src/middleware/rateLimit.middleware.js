@@ -47,13 +47,27 @@ export const presignBurstLimiter = rateLimit({
   statusCode: 429,
 });
 
+// Phase 0: confirm/complete burst limiter — max 20 confirmations per minute
+// per user. confirm-upload, multipart/presign-parts and multipart/complete
+// previously had no limiter at all, so a client could hammer the R2
+// HeadObject / queue path for free. 20/min is well above the legitimate
+// rate (one confirm per upload) and below abuse levels.
+export const confirmUploadLimiter = rateLimit({
+  store: makeStore('confirm'),
+  windowMs: 60 * 1000,
+  max: isDev ? 1000 : 20,
+  keyGenerator: (req) => req.user?.id || ipKeyGenerator(req),
+  message: 'Too many upload confirmations. Please wait a moment before trying again.',
+  statusCode: 429,
+});
+
 // Session chat limiter: dynamic per-plan (Free: 60/hr, Pro/Admin: 500/hr, Dev: 1000/hr)
 export const sessionChatLimiter = rateLimit({
   store: makeStore('chat'),
   windowMs: 60 * 60 * 1000,
   max: getChatMax,
   keyGenerator: (req) => req.user?.id || ipKeyGenerator(req),
-  message: 'Too many messages. Please wait before sending another.',
+  message: 'Too many messages. Please wait before sending again.',
   statusCode: 429,
 });
 
