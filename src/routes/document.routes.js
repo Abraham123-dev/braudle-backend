@@ -1,8 +1,7 @@
 import { Router } from 'express';
 import { verifyJWT } from '../middleware/auth.middleware.js';
-import { uploadSingle } from '../middleware/upload.middleware.js';
 import { validate } from '../middleware/validate.middleware.js';
-import { presignBurstLimiter } from '../middleware/rateLimit.middleware.js';
+import { presignBurstLimiter, confirmUploadLimiter } from '../middleware/rateLimit.middleware.js';
 import {
   uploadSchema,
   getPresignedUrlSchema,
@@ -12,7 +11,6 @@ import {
   abortMultipartSchema,
 } from '../validators/document.validator.js';
 import {
-  uploadDocument,
   getDocuments,
   getDocument,
   getDocumentStatus,
@@ -34,6 +32,8 @@ const router = Router();
 
 // DEPRECATED: Legacy upload route — buffers entire file in Node RAM via multer.
 // Returns 410 Gone to force all callers onto the presigned URL path.
+// Phase 0: the legacy uploadDocument controller and the multer middleware
+// were deleted — nothing live imports them any more.
 router.post('/upload', (_req, res) => {
   res.status(410).json({
     status: 'error',
@@ -44,12 +44,12 @@ router.post('/upload', (_req, res) => {
 
 // Direct single-file upload routes
 router.post('/presigned-url', verifyJWT, presignBurstLimiter, validate(getPresignedUrlSchema), getPresignedUrl);
-router.post('/confirm-upload', verifyJWT, validate(confirmUploadSchema), confirmUpload);
+router.post('/confirm-upload', verifyJWT, confirmUploadLimiter, validate(confirmUploadSchema), confirmUpload);
 
 // Multipart direct upload routes
 router.post('/multipart/initiate', verifyJWT, presignBurstLimiter, validate(getPresignedUrlSchema), initiateMultipart);
-router.post('/multipart/presign-parts', verifyJWT, validate(presignPartsSchema), presignParts);
-router.post('/multipart/complete', verifyJWT, validate(completeMultipartSchema), completeMultipart);
+router.post('/multipart/presign-parts', verifyJWT, confirmUploadLimiter, validate(presignPartsSchema), presignParts);
+router.post('/multipart/complete', verifyJWT, confirmUploadLimiter, validate(completeMultipartSchema), completeMultipart);
 router.post('/multipart/abort', verifyJWT, validate(abortMultipartSchema), abortMultipart);
 
 // Basic CRUD for documents
@@ -63,4 +63,4 @@ router.post('/:id/concept-flashcards', verifyJWT, generateConceptFlashcards);
 router.get('/:id/flashcard-decks', verifyJWT, getDocumentFlashcardDecks);
 router.delete('/:id', verifyJWT, deleteDocument);
 
-export default router;
+export default router;
