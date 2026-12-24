@@ -93,6 +93,19 @@ const documentSchema = new mongoose.Schema(
       type: Number,
       default: 0,
     },
+    // Phase 1 (RAG v1) — extraction coverage. This is what makes every
+    // downstream message honest: how many pages were actually read, whether
+    // the file was scanned, and whether anything was truncated. A document
+    // with pagesExtracted < pageCount is partial, never silently complete.
+    // `truncated` is true when pages were skipped (e.g. the OCR cap in the
+    // scanned path) or the extracted text was cut short.
+    extraction: {
+      pageCount: { type: Number, default: 0 },
+      pagesExtracted: { type: Number, default: 0 },
+      charsExtracted: { type: Number, default: 0 },
+      scanned: { type: Boolean, default: false },
+      truncated: { type: Boolean, default: false },
+    },
     // AI-extracted learning intelligence
     topics: {
       type: [String],

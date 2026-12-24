@@ -2,6 +2,7 @@ import { asyncHandler } from '../utils/asyncHandler.js';
 import { AppError } from '../utils/AppError.js';
 import Session from '../models/Session.model.js';
 import Document from '../models/Document.model.js';
+import { getDocumentChunkModel } from '../config/vectorDb.js';
 import StudentProfile from '../models/StudentProfile.model.js';
 import Conversation from '../models/Conversation.model.js';
 import User from '../models/User.model.js';
@@ -270,6 +271,31 @@ export const chatSession = asyncHandler(async (req, res) => {
     .select('chunks topics summary title totalChunks type chunkEmbeddings knowledgeCache sessionMemory');
   if (!document) throw new AppError('Document not found', 404);
 
+  // Phase 1 (RAG v1): chat retrieval reads from DocumentChunk
+  // (braudle-vectors DB, same cluster/connection) when rows exist for this
+  // document. The rows carry page provenance, which the legacy arrays do
+  // not. Legacy documents processed before Phase 1 have no rows, so fall
+  // back to Document.chunks / chunkEmbeddings exactly as before. These
+  // are local variables only — the Document is never overwritten here, so
+  // the later document.save() calls in this handler cannot persist them.
+  let chunkTexts = document.chunks || [];
+  let retrievalEmbeddings = document.chunkEmbeddings || [];
+  let chunkMeta = [];
+  try {
+    const DocumentChunk = getDocumentChunkModel();
+    const chunkRows = await DocumentChunk.find({ documentId: document._id })
+      .sort({ chunkIndex: 1 })
+      .select('text embedding chunkIndex pageFrom pageTo section tokenCount')
+      .lean();
+    if (chunkRows.length > 0) {
+      chunkTexts = chunkRows.map((c) => c.text);
+      retrievalEmbeddings = chunkRows.map((c) => c.embedding || []);
+      chunkMeta = chunkRows.map((c) => ({ pageFrom: c.pageFrom, pageTo: c.pageTo, section: c.section }));
+    }
+  } catch (chunkLoadErr) {
+    console.error('[CHAT SESSION] Failed to load DocumentChunk rows, falling back to Document chunks:', chunkLoadErr.message);
+  }
+
   // Cache-aware profile fetch — avoids a MongoDB hit on every chat message
   const profile = await ProfileService.getProfile(userId);
   if (!profile) throw new AppError('Student profile not found', 404);
@@ -530,11 +556,15 @@ export const chatSession = asyncHandler(async (req, res) => {
     summaryMemory:      conversation.summaryMemory || '',
   };
 
-  let currentChunk = (document.chunks && document.chunks[session.currentChunkIndex]) || '';
+  let currentChunk = (chunkTexts && chunkTexts[session.currentChunkIndex]) || '';
   let referencedChunk = '';
 
   // 2.1. Hybrid RAG: If student sends a query (not 'ready'), perform similarity + keyword matching
-  if (message && message !== 'ready' && document.chunks && document.chunks.length > 0) {
+  // Phase 1: runs over DocumentChunk rows when they exist (chunkTexts /
+  // retrievalEmbeddings above), legacy Document arrays otherwise. Same
+  // algorithm, same 0.40 gate — Phase 2 removes the gate and switches to
+  // Atlas Vector Search.
+  if (message && message !== 'ready' && chunkTexts && chunkTexts.length > 0) {
     try {
       const queryEmbedding = await AIService.generateEmbedding(message);
       
@@ -563,7 +593,7 @@ export const chatSession = asyncHandler(async (req, res) => {
       };
 
       // 1. Calculate Vector Scores & Ranks in async batches (15 at a time)
-      const chunkEmbeddings = document.chunkEmbeddings || [];
+      const chunkEmbeddings = retrievalEmbeddings;
       const vectorRanked = [];
 
       const processVectorBatch = (batch, startIndex) => {
@@ -612,7 +642,7 @@ export const chatSession = asyncHandler(async (req, res) => {
         });
       };
 
-      await processAsyncBatch(document.chunks, 15, processKeywordBatch);
+      await processAsyncBatch(chunkTexts, 15, processKeywordBatch);
       keywordRanked.sort((a, b) => b.score - a.score);
 
       // 3. Merge rankings using Reciprocal Rank Fusion (RRF)
@@ -630,11 +660,11 @@ export const chatSession = asyncHandler(async (req, res) => {
       });
 
       const finalRRFList = [];
-      for (let i = 0; i < document.chunks.length; i++) {
+      for (let i = 0; i < chunkTexts.length; i++) {
         finalRRFList.push({
           index: i,
           rrfScore: rrfScores.get(i) || 0,
-          content: document.chunks[i]
+          content: chunkTexts[i]
         });
       }
       finalRRFList.sort((a, b) => b.rrfScore - a.rrfScore);
@@ -652,15 +682,25 @@ export const chatSession = asyncHandler(async (req, res) => {
           .slice(0, 3);
 
         if (topRelevantChunks.length > 0) {
+          // Phase 1: label retrieved chunks with their page range (and
+          // section, when known) so the model — and later the frontend —
+          // can cite where an answer came from. Legacy chunks have no
+          // page metadata and keep the old "[Section N]" label.
           referencedChunk = topRelevantChunks
-            .map(c => `[Section ${c.index + 1}]:\n${c.content}`)
+            .map((c) => {
+              const meta = chunkMeta[c.index];
+              const label = meta && meta.pageFrom != null
+                ? `[p. ${meta.pageFrom}–${meta.pageTo}${meta.section ? ` — § ${meta.section}` : ''}]`
+                : `[Section ${c.index + 1}]`;
+              return `${label}:\n${c.content}`;
+            })
             .join('\n\n');
         }
 
         // If in ask mode, focus on the closest match
         const topRRFMatch = finalRRFList[0];
         if (session.mode === 'ask' && topRRFMatch) {
-          currentChunk = document.chunks[topRRFMatch.index];
+          currentChunk = chunkTexts[topRRFMatch.index];
           documentContext.currentChunkIndex = topRRFMatch.index;
         }
       }

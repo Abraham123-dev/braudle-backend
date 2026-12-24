@@ -3,8 +3,9 @@ import Redis from 'ioredis';
 import { env } from '../config/env.js';
 import { connectDB } from '../config/db.js';
 import Document from '../models/Document.model.js';
+import { getDocumentChunkModel } from '../config/vectorDb.js';
 import * as StorageService from '../services/storage.service.js';
-import { splitIntoChunks, splitIntoChunksSemantic } from '../utils/chunker.js';
+import { splitIntoChunks, splitPagesIntoTokenChunks } from '../utils/chunker.js';
 import { 
   buildDocumentUnderstandingPrompt, 
   buildKnowledgeCachePromptA, 
@@ -157,6 +158,7 @@ export const extractionWorker = new Worker(
           chunks: existingDoc.chunks,
           chunkEmbeddings: existingDoc.chunkEmbeddings,
           totalChunks: existingDoc.totalChunks,
+          extraction: existingDoc.extraction,
           topics: existingDoc.topics,
           summary: existingDoc.summary,
           detailedSummary: existingDoc.detailedSummary,
@@ -170,6 +172,45 @@ export const extractionWorker = new Worker(
           processingStage: 'ready'
         });
 
+        // Phase 1: copy the source document's DocumentChunk rows too, so the
+        // duplicate has the same retrieval source. Legacy docs (pre-Phase 1)
+        // have no rows — rebuild them from the copied chunks, with no page
+        // provenance, instead of leaving the duplicate unretrievable.
+        try {
+          const DocumentChunk = getDocumentChunkModel();
+          const sourceChunks = await DocumentChunk.find({ documentId: existingDoc._id })
+            .sort({ chunkIndex: 1 })
+            .lean();
+          const rows = sourceChunks.length > 0
+            ? sourceChunks.map((c) => ({
+                userId: doc.userId,
+                documentId: doc._id,
+                chunkIndex: c.chunkIndex,
+                text: c.text,
+                pageFrom: c.pageFrom,
+                pageTo: c.pageTo,
+                section: c.section,
+                tokenCount: c.tokenCount,
+                embedding: c.embedding || [],
+              }))
+            : (existingDoc.chunks || []).map((text, chunkIndex) => ({
+                userId: doc.userId,
+                documentId: doc._id,
+                chunkIndex,
+                text,
+                pageFrom: null,
+                pageTo: null,
+                section: null,
+                tokenCount: 0,
+                embedding: (existingDoc.chunkEmbeddings || [])[chunkIndex] || [],
+              }));
+          if (rows.length > 0) {
+            await DocumentChunk.insertMany(rows, { ordered: false });
+          }
+        } catch (copyErr) {
+          console.warn(`[WORKER: EXTRACTION] Failed to copy DocumentChunk rows for dedup ${documentId}:`, copyErr.message);
+        }
+
         await publishProgress(documentId, 'ready', 'ready', {
           topics: existingDoc.topics,
           summary: existingDoc.summary
@@ -178,6 +219,11 @@ export const extractionWorker = new Worker(
       }
 
       let extractedText = '';
+      // Phase 1 — per-page extraction. `pages` is the provenance record:
+      // one entry per page, in order. Scanned/image paths rebuild it below.
+      let pages = [];
+      let pageCount = 0;
+      let scanned = false;
 
       if (doc.type === 'pdf') {
         const parser = new PDFParse({ data: fileBuffer });
@@ -185,20 +231,50 @@ export const extractionWorker = new Worker(
         await parser.destroy();
         extractedText = pdfData.text;
 
+        // pdf-parse v2 returns { text, pages: [{ num, text }], total }.
+        // The old code read pdfData.numpages (a v1 field), which is
+        // undefined in v2 — so the scanned check below never fired.
+        pageCount = pdfData.total || (Array.isArray(pdfData.pages) ? pdfData.pages.length : 0) || pdfData.numpages || 0;
+        if (Array.isArray(pdfData.pages) && pdfData.pages.length > 0) {
+          pages = pdfData.pages.map((p, i) => ({
+            page: p.num ?? i + 1,
+            text: cleanExtractedText(p.text || ''),
+          }));
+        } else if (extractedText) {
+          // Fallback: split the merged text on pdf-parse page markers
+          // ("-- 1 of 3 --"). Page numbers are best-effort here.
+          const parts = extractedText.split(/--\s*(\d+)\s+of\s+(\d+)\s*--/);
+          const fallbackPages = [];
+          for (let i = 1; i < parts.length; i += 3) {
+            fallbackPages.push({
+              page: parseInt(parts[i], 10) || fallbackPages.length + 1,
+              text: cleanExtractedText(parts[i + 1] || ''),
+            });
+          }
+          pages = fallbackPages.length > 0
+            ? fallbackPages
+            : [{ page: 1, text: cleanExtractedText(extractedText) }];
+        }
+
         // Check if the PDF has almost no text (scanned PDF / photos of handwritten notes)
         const cleanText = cleanExtractedText(extractedText);
         // Use text density to reliably catch large scanned PDFs (where only page numbers are extracted)
-        const textDensity = cleanText ? (cleanText.length / pdfData.numpages) : 0;
+        const textDensity = cleanText ? (cleanText.length / Math.max(pageCount, 1)) : 0;
 
         if (!cleanText || textDensity < 100) {
+          scanned = true;
           console.log(`[WORKER: EXTRACTION] PDF ${documentId} has low text density (${textDensity.toFixed(2)} chars/page). Detected as scanned document.`);
-          
+
           try {
             console.log(`[WORKER: EXTRACTION] Attempting native PDF extraction via OpenRouter Gateway...`);
             extractedText = await AIService.extractPDFNative(fileBuffer, fileKey);
+            // Native extraction returns one merged string with no per-page
+            // split, and its output is capped by the provider — record it
+            // as a single page-spanning block, not as full per-page coverage.
+            pages = [{ page: 1, text: cleanExtractedText(extractedText) }];
           } catch (nativeErr) {
             console.log(`[WORKER: EXTRACTION] Native PDF extraction unavailable or failed: ${nativeErr.message}. Falling back to Vision OCR images...`);
-            
+
             const { pdfToPng } = await import('pdf-to-png-converter');
             const images = await pdfToPng(fileBuffer, {
               viewportScale: 1.5 // increase resolution slightly for cleaner Vision OCR readings
@@ -208,21 +284,26 @@ export const extractionWorker = new Worker(
 
             // Bug fix: was Promise.all — one page failure killed the entire document.
             // Now sequential with per-page error recovery and rate-limit delay between pages.
+            // Phase 5 raises this cap to all pages; Phase 1 keeps it and
+            // records the loss in `extraction` instead of hiding it.
             const pagesToProcess = images.slice(0, 10);
             console.log(`[WORKER: EXTRACTION] Processing ${pagesToProcess.length} pages sequentially...`);
 
             const pageTranscriptions = [];
+            const ocrPages = [];
             for (const [index, page] of pagesToProcess.entries()) {
               try {
                 const pageBuffer = page.content;
                 if (pageBuffer.length > 10 * 1024 * 1024) {
                   console.warn(`[WORKER: EXTRACTION] Page ${index + 1} exceeds 10MB limit. Skipping.`);
                   pageTranscriptions.push(`--- PAGE ${index + 1} ---\n[Page too large to process]`);
+                  ocrPages.push({ page: index + 1, text: '' });
                   continue;
                 }
                 const base64 = pageBuffer.toString('base64');
                 const pageText = await AIService.transcribeImage(base64, 'image/png');
                 pageTranscriptions.push(`--- PAGE ${index + 1} ---\n${pageText}`);
+                ocrPages.push({ page: index + 1, text: cleanExtractedText(pageText) });
                 // Publish per-page progress so the bar visibly moves during OCR
                 publishProgress(documentId, 'extracting_content', 'processing', {
                   heartbeat: true,
@@ -232,6 +313,7 @@ export const extractionWorker = new Worker(
               } catch (pageErr) {
                 console.warn(`[WORKER: EXTRACTION] Page ${index + 1} transcription failed, skipping:`, pageErr.message);
                 pageTranscriptions.push(`--- PAGE ${index + 1} ---\n[Page could not be transcribed]`);
+                ocrPages.push({ page: index + 1, text: '' });
               }
               // Pause between pages to avoid vision API rate limits
               if (index < pagesToProcess.length - 1) {
@@ -240,6 +322,7 @@ export const extractionWorker = new Worker(
             }
 
             extractedText = pageTranscriptions.join('\n\n');
+            pages = ocrPages;
           }
         }
       } else {
@@ -253,6 +336,8 @@ export const extractionWorker = new Worker(
         else if (extension === 'webp') mimeType = 'image/webp';
 
         extractedText = await AIService.transcribeImage(base64, mimeType);
+        pageCount = 1;
+        pages = [{ page: 1, text: cleanExtractedText(extractedText) }];
       }
 
       if (!extractedText || extractedText.trim().length === 0) {
@@ -260,26 +345,77 @@ export const extractionWorker = new Worker(
       }
 
       extractedText = cleanExtractedText(extractedText);
+      // Keep `pages` in step with the final cleaned text for the image path
+      // (its page was built from the pre-clean text above).
+      if (doc.type !== 'pdf' && pages.length === 1) {
+        pages = [{ page: 1, text: extractedText }];
+      }
 
-      // 3. Chunk text
+      // Phase 1 — extraction coverage. For text PDFs, blank pages are
+      // legitimately empty, so `truncated` only means "scanned pages were
+      // skipped": the OCR cap (Phase 5) or the native provider cap.
+      const pagesExtracted = pages.filter((p) => (p.text || '').trim().length > 0).length;
+      const truncated = scanned && pagesExtracted < pageCount;
+      const extraction = {
+        pageCount,
+        pagesExtracted,
+        charsExtracted: extractedText.length,
+        scanned,
+        truncated,
+      };
+
+      // 3. Chunk text — Phase 1: ~800 tokens, 100-150 token overlap,
+      // page provenance on every chunk, stored in DocumentChunk.
       await Document.findByIdAndUpdate(documentId, { processingStage: 'identifying_concepts' });
       await publishProgress(documentId, 'identifying_concepts', 'processing');
 
-      // Use semantic chunking for PDFs (topic-boundary-aware).
-      // Falls back to fixed chunking if the embedding API is unavailable.
-      let chunks;
+      // The old semantic chunker embedded every sentence before chunking,
+      // then the embedding worker re-embedded every chunk — it is removed
+      // in Phase 1 (see src/utils/chunker.js). PDFs use token chunking over
+      // the per-page text; images keep the legacy word chunker.
+      let chunkObjects;
       const isPDF = doc?.type === 'pdf' || fileKey?.toLowerCase().endsWith('.pdf');
-      if (isPDF) {
-        try {
-          chunks = await splitIntoChunksSemantic(extractedText, { targetWords: 350, similarityThreshold: 0.30 });
-          if (!chunks || chunks.length === 0) throw new Error('Semantic chunker returned empty result');
-          console.log(`[WORKER] Semantic chunking produced ${chunks.length} chunks for ${documentId}`);
-        } catch (semanticErr) {
-          console.warn(`[WORKER] Semantic chunking failed, falling back to fixed: ${semanticErr.message}`);
-          chunks = splitIntoChunks(extractedText);
-        }
+      if (isPDF && pages.length > 0) {
+        chunkObjects = splitPagesIntoTokenChunks(pages, { targetTokens: 800, overlapTokens: 125 });
+        if (!chunkObjects || chunkObjects.length === 0) throw new Error('Token chunker returned empty result');
+        console.log(`[WORKER] Token chunking produced ${chunkObjects.length} chunks for ${documentId}`);
       } else {
-        chunks = splitIntoChunks(extractedText);
+        const texts = splitIntoChunks(extractedText);
+        chunkObjects = texts.map((text, chunkIndex) => ({
+          text,
+          chunkIndex,
+          pageFrom: pages[0]?.page ?? 1,
+          pageTo: pages[0]?.page ?? 1,
+          section: null,
+          tokenCount: 0,
+        }));
+      }
+      const chunks = chunkObjects.map((c) => c.text);
+
+      // Store chunks in the DocumentChunk collection (braudle-vectors DB,
+      // same cluster/connection). This is the retrieval source of truth
+      // from Phase 1 onward. If this write fails, fail the extraction —
+      // a document marked ready with no chunks would be unretrievable.
+      try {
+        const DocumentChunk = getDocumentChunkModel();
+        await DocumentChunk.deleteMany({ documentId: doc._id });
+        await DocumentChunk.insertMany(
+          chunkObjects.map((c) => ({
+            userId: doc.userId,
+            documentId: doc._id,
+            chunkIndex: c.chunkIndex,
+            text: c.text,
+            pageFrom: c.pageFrom,
+            pageTo: c.pageTo,
+            section: c.section,
+            tokenCount: c.tokenCount,
+            embedding: [],
+          })),
+          { ordered: false }
+        );
+      } catch (chunkErr) {
+        console.error(`[WORKER: EXTRACTION] Failed to store DocumentChunk rows for ${documentId}:`, chunkErr.message);
+        throw chunkErr;
       }
 
       // 4. Topic extraction & summary
@@ -338,10 +474,15 @@ export const extractionWorker = new Worker(
       await publishProgress(documentId, 'preparing_tutor', 'processing');
 
       // 6. Mark document as READY. The user can now view it and start study chats immediately!
+      // Phase 1 note: `rawText` / `chunks` / `chunkEmbeddings` are still
+      // populated here — quiz, concept-map, detailed-summary and
+      // explain-selection still read them (see Phase 1 summary). They are
+      // no longer the retrieval source; DocumentChunk is.
       await Document.findByIdAndUpdate(documentId, {
         rawText: extractedText,
         chunks,
         totalChunks: chunks.length,
+        extraction,
         topics,
         summary,
         fileHash,
@@ -444,6 +585,26 @@ export const embeddingWorker = new Worker(
       }
 
       await Document.findByIdAndUpdate(documentId, { chunkEmbeddings });
+
+      // Phase 1: mirror the embeddings into DocumentChunk, so chat
+      // retrieval reads them from the new collection. The 800-chunk
+      // remote cap and the TF-IDF/zero fallbacks above are unchanged in
+      // Phase 1 — Phase 2 removes them.
+      try {
+        const DocumentChunk = getDocumentChunkModel();
+        const ops = chunkEmbeddings.map((embedding, chunkIndex) => ({
+          updateOne: {
+            filter: { documentId, chunkIndex },
+            update: { $set: { embedding } },
+          },
+        }));
+        if (ops.length > 0) {
+          await DocumentChunk.bulkWrite(ops, { ordered: false });
+        }
+      } catch (embSyncErr) {
+        console.error(`[WORKER: EMBEDDINGS] Failed to sync embeddings to DocumentChunk for ${documentId}:`, embSyncErr.message);
+      }
+
       console.log(`[WORKER: EMBEDDINGS] Completed embeddings for document: ${documentId}`);
       return { success: true, embeddingsCount: chunkEmbeddings.length };
 
